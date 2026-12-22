@@ -11,7 +11,9 @@
 4. Тестер нажимает "Выставить оценку" и выбирает ранг от F до S+.
 5. Игрок получает результат, /profile показывает его ранги.
 
-Админ-команды:
+Админ-панель: команда /admin (всё делается кнопками).
+
+Админ-команды (то же самое текстом):
 /addcat Название          - добавить категорию
 /delcat Название          - удалить категорию
 /addtester ID Категория   - назначить тестера в категорию (или "все")
@@ -30,8 +32,12 @@ import sqlite3
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -40,7 +46,31 @@ DB_PATH = os.getenv("DB_PATH", "tiers.db")
 
 # Ранги от худшего к лучшему. Меняй как хочешь.
 RANKS = ["F", "E", "D", "C", "B", "A", "S", "S+"]
-DEFAULT_CATEGORIES = ["Аим бокс", "ПВП", "Пис контроль", "Эдиты", "Билды"]
+DEFAULT_CATEGORIES = [
+    "🎯 Аим",
+    "🏗 Фри билд",
+    "🧱 Пис контроль",
+    "✏️ Эдиты",
+    "🥊 Бокс ПВП",
+    "🧠 Понимание игры",
+    "🧊 Нерв контроль",
+    "🤝 Работа в команде",
+]
+
+# Старые названия -> новые (чтобы не потерять тестеров и результаты при обновлении)
+RENAMES = {
+    "Аим бокс": "🎯 Аим",
+    "Билды": "🏗 Фри билд",
+    "Пис контроль": "🧱 Пис контроль",
+    "Эдиты": "✏️ Эдиты",
+    "ПВП": "🥊 Бокс ПВП",
+}
+
+RANK_EMOJI = {"F": "🪨", "E": "🥉", "D": "🥈", "C": "✅", "B": "💎", "A": "⭐", "S": "🔥", "S+": "👑"}
+
+
+def rank_icon(grade: str) -> str:
+    return RANK_EMOJI.get(grade, "🏅")
 
 router = Router()
 
@@ -70,14 +100,20 @@ CREATE TABLE IF NOT EXISTS requests(
     grade TEXT,
     created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS users(
+    user_id INTEGER PRIMARY KEY
+);
 """
 
 
 def _init_db_sync():
     con = sqlite3.connect(DB_PATH)
     con.executescript(SCHEMA)
+    for old, new in RENAMES.items():
+        con.execute("UPDATE OR IGNORE categories SET name=? WHERE name=?", (new, old))
     for name in DEFAULT_CATEGORIES:
         con.execute("INSERT OR IGNORE INTO categories(name) VALUES(?)", (name,))
+    con.execute("INSERT OR IGNORE INTO users(user_id) SELECT DISTINCT player_id FROM requests")
     con.commit()
     con.close()
 
@@ -113,8 +149,17 @@ def mention(uid: int, name: str) -> str:
     return f'<a href="tg://user?id={uid}">{escape(name)}</a>'
 
 
+def _norm(s: str) -> str:
+    """Убирает смайлики и лишнее, чтобы '/addtester 1 аим' находил '🎯 Аим'."""
+    return "".join(ch for ch in s if ch.isalnum() or ch.isspace()).strip().lower()
+
+
 async def cat_by_name(name: str):
-    return await q("SELECT * FROM categories WHERE name = ? COLLATE NOCASE", (name,), one=True)
+    target = _norm(name)
+    for c in await q("SELECT * FROM categories"):
+        if _norm(c["name"]) == target:
+            return c
+    return None
 
 
 async def categories_kb() -> InlineKeyboardMarkup | None:
@@ -129,8 +174,15 @@ async def categories_kb() -> InlineKeyboardMarkup | None:
 
 
 # ---------- Игрок ----------
+@router.message(Command("admin"))
+async def admin_denied(m: Message):
+    await m.answer("Только для админа.")
+
+
 @router.message(CommandStart())
-async def start(m: Message):
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    await q("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (m.from_user.id,), commit=True)
     kb = await categories_kb()
     if not kb:
         return await m.answer("Категорий пока нет. Админ ещё не настроил бота.")
@@ -256,7 +308,7 @@ async def profile(m: Message):
     latest = {}
     for r in rows:
         latest.setdefault(r["name"], r["grade"])
-    lines = [f"• {escape(n)}: <b>{g}</b>" for n, g in latest.items()]
+    lines = [f"{escape(n)}: {rank_icon(g)} <b>{g}</b>" for n, g in latest.items()]
     await m.answer("🏆 <b>Твои ранги</b>\n" + "\n".join(lines))
 
 
@@ -339,12 +391,12 @@ async def set_rank(c: CallbackQuery):
     cat_name = escape(cat["name"]) if cat else "?"
     await c.message.edit_text(
         f"🏁 Готово. {mention(req['player_id'], req['player_name'])} получил "
-        f"<b>{grade}</b> в «{cat_name}»."
+        f"{rank_icon(grade)} <b>{grade}</b> в «{cat_name}»."
     )
     try:
         await c.bot.send_message(
             req["player_id"],
-            f"🏆 Твой результат тир-теста\nКатегория: <b>{cat_name}</b>\nРанг: <b>{grade}</b>\n\n"
+            f"🏆 <b>Твой результат тир-теста</b>\n\nКатегория: <b>{cat_name}</b>\nРанг: {rank_icon(grade)} <b>{grade}</b>\n\n"
             f"Все ранги: /profile",
         )
     except Exception:
@@ -460,6 +512,484 @@ async def list_testers(m: Message, command: CommandObject):
     await m.answer("\n".join(out))
 
 
+# ---------- Админ-панель (/admin) ----------
+admin_router = Router()
+admin_router.message.filter(F.from_user.id.in_(ADMIN_IDS))
+admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
+
+
+class AdminStates(StatesGroup):
+    tester_id = State()
+    cat_new = State()
+    cat_rename = State()
+    broadcast = State()
+
+
+STATUS_EMOJI = {"pending": "⏳", "accepted": "🎮", "done": "🏁", "declined": "❌", "cancelled": "🚫"}
+
+
+async def show(target, text, kb=None):
+    """Редактирует сообщение (если нажали кнопку) или отправляет новое."""
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e):
+                raise
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+def kb_back(target="a:home", text="⬅️ Назад"):
+    kb = InlineKeyboardBuilder()
+    kb.button(text=text, callback_data=target)
+    return kb.as_markup()
+
+
+def yes_no(yes, no):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✅ Да", callback_data=yes)
+    kb.button(text="❌ Нет", callback_data=no)
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+async def get_text(m: Message, state: FSMContext):
+    """Текст из сообщения в режиме ввода. Если админ отправил команду, ввод отменяется."""
+    if not m.text:
+        await m.answer("Пришли текстом.")
+        return None
+    if m.text.startswith("/"):
+        await state.clear()
+        raise SkipHandler
+    return m.text.strip()
+
+
+# ----- экраны -----
+def home_screen():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="👥 Тестеры", callback_data="a:ts")
+    kb.button(text="📂 Категории", callback_data="a:cs")
+    kb.button(text="📊 Статистика", callback_data="a:st")
+    kb.button(text="📋 Заявки", callback_data="a:rq")
+    kb.button(text="📢 Рассылка", callback_data="a:bc")
+    kb.adjust(2)
+    return "🛠 <b>Админ-панель</b>\nВыбери раздел:", kb.as_markup()
+
+
+async def testers_screen():
+    ts = await q(
+        """SELECT t.user_id, t.name, COUNT(tc.cat_id) AS n FROM testers t
+           LEFT JOIN tester_cats tc ON tc.user_id = t.user_id
+           GROUP BY t.user_id ORDER BY t.name"""
+    )
+    kb = InlineKeyboardBuilder()
+    for t in ts:
+        kb.button(text=f"👤 {t['name']} · категорий: {t['n']}", callback_data=f"a:t:{t['user_id']}")
+    kb.button(text="➕ Добавить тестера", callback_data="a:tadd")
+    kb.button(text="⬅️ Назад", callback_data="a:home")
+    kb.adjust(1)
+    text = "👥 <b>Тестеры</b>\n" + (
+        "Нажми на тестера, чтобы настроить его категории." if ts else "Тестеров пока нет."
+    )
+    return text, kb.as_markup()
+
+
+async def tester_screen(uid):
+    t = await q("SELECT * FROM testers WHERE user_id=?", (uid,), one=True)
+    if not t:
+        return await testers_screen()
+    cats = await q("SELECT * FROM categories ORDER BY id")
+    have = {r["cat_id"] for r in await q("SELECT cat_id FROM tester_cats WHERE user_id=?", (uid,))}
+    kb = InlineKeyboardBuilder()
+    for c in cats:
+        mark = "✅" if c["id"] in have else "⬜"
+        kb.button(text=f"{mark} {c['name']}", callback_data=f"a:tc:{uid}:{c['id']}")
+    kb.button(text="🗑 Удалить тестера", callback_data=f"a:tdel:{uid}")
+    kb.button(text="⬅️ Назад", callback_data="a:ts")
+    kb.adjust(1)
+    text = (
+        f"👤 <b>{escape(t['name'])}</b> (<code>{uid}</code>)\n"
+        "Нажимай на категории, чтобы включать и выключать их (✅ = может тестировать)."
+    )
+    return text, kb.as_markup()
+
+
+async def cats_screen():
+    cats = await q("SELECT * FROM categories ORDER BY id")
+    kb = InlineKeyboardBuilder()
+    for c in cats:
+        kb.button(text=c["name"], callback_data=f"a:c:{c['id']}")
+    kb.button(text="➕ Добавить категорию", callback_data="a:cadd")
+    kb.button(text="⬅️ Назад", callback_data="a:home")
+    kb.adjust(1)
+    text = "📂 <b>Категории</b>\n" + ("Нажми на категорию, чтобы изменить." if cats else "Категорий пока нет.")
+    return text, kb.as_markup()
+
+
+async def cat_screen(cid):
+    c = await q("SELECT * FROM categories WHERE id=?", (cid,), one=True)
+    if not c:
+        return await cats_screen()
+    ts = await q(
+        """SELECT t.name FROM testers t
+           JOIN tester_cats tc ON tc.user_id = t.user_id WHERE tc.cat_id=?""",
+        (cid,),
+    )
+    done = (await q("SELECT COUNT(*) AS n FROM requests WHERE cat_id=? AND status='done'", (cid,), one=True))["n"]
+    names = ", ".join(escape(t["name"]) for t in ts) or "—"
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✏️ Переименовать", callback_data=f"a:cren:{cid}")
+    kb.button(text="🗑 Удалить", callback_data=f"a:cdel:{cid}")
+    kb.button(text="⬅️ Назад", callback_data="a:cs")
+    kb.adjust(2, 1)
+    text = f"📂 <b>{escape(c['name'])}</b>\nТестеры: {names}\nПроведено тестов: {done}"
+    return text, kb.as_markup()
+
+
+async def stats_screen():
+    users = (await q("SELECT COUNT(*) AS n FROM users", one=True))["n"]
+    st = {r["status"]: r["n"] for r in await q("SELECT status, COUNT(*) AS n FROM requests GROUP BY status")}
+    by_cat = await q(
+        """SELECT c.name, COUNT(r.id) AS n FROM categories c
+           LEFT JOIN requests r ON r.cat_id = c.id AND r.status='done'
+           GROUP BY c.id ORDER BY c.id"""
+    )
+    by_tester = await q(
+        """SELECT t.name, COUNT(r.id) AS n FROM testers t
+           LEFT JOIN requests r ON r.tester_id = t.user_id AND r.status='done'
+           GROUP BY t.user_id ORDER BY n DESC"""
+    )
+    g = lambda s: st.get(s, 0)
+    lines = [
+        "📊 <b>Статистика</b>",
+        f"👥 Пользователей в боте: <b>{users}</b>",
+        f"📨 Заявок всего: <b>{sum(st.values())}</b>",
+        f"⏳ Ждут ответа: {g('pending')} · 🎮 Идут тесты: {g('accepted')} · 🏁 Завершено: {g('done')}",
+        f"❌ Отклонено: {g('declined')} · 🚫 Отменено: {g('cancelled')}",
+        "",
+        "<b>Завершённые тесты по категориям:</b>",
+    ]
+    lines += [f"• {escape(r['name'])}: {r['n']}" for r in by_cat] or ["—"]
+    lines += ["", "<b>По тестерам:</b>"]
+    lines += [f"• {escape(r['name'])}: {r['n']}" for r in by_tester] or ["—"]
+    return "\n".join(lines), kb_back()
+
+
+async def requests_screen():
+    rows = await q(
+        """SELECT r.*, c.name AS cname, t.name AS tname FROM requests r
+           LEFT JOIN categories c ON c.id = r.cat_id
+           LEFT JOIN testers t ON t.user_id = r.tester_id
+           ORDER BY r.id DESC LIMIT 10"""
+    )
+    if not rows:
+        return "📋 <b>Заявки</b>\nЗаявок пока нет.", kb_back()
+    lines = ["📋 <b>Последние заявки</b>"]
+    kb = InlineKeyboardBuilder()
+    has_active = False
+    for r in rows:
+        grade = f" · {rank_icon(r['grade'])} {r['grade']}" if r["grade"] else ""
+        lines.append(
+            f"{STATUS_EMOJI.get(r['status'], '•')} #{r['id']} {escape(r['cname'] or '—')} · "
+            f"{escape(r['player_name'])} → {escape(r['tname'] or str(r['tester_id']))}{grade}"
+        )
+        if r["status"] in ("pending", "accepted"):
+            kb.button(text=f"🚫 Закрыть #{r['id']}", callback_data=f"a:rc:{r['id']}")
+            has_active = True
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="a:home"))
+    if has_active:
+        lines.append("\nКнопки ниже закрывают зависшие заявки.")
+    return "\n".join(lines), kb.as_markup()
+
+
+# ----- вход, главная, отмена -----
+@admin_router.message(Command("admin", "cancel"))
+async def admin_cmd(m: Message, state: FSMContext):
+    await state.clear()
+    text, kb = home_screen()
+    await m.answer(text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data.in_({"a:home", "a:x"}))
+async def cb_home(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = home_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+# ----- тестеры -----
+@admin_router.callback_query(F.data == "a:ts")
+async def cb_testers(c: CallbackQuery):
+    text, kb = await testers_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:t:"))
+async def cb_tester(c: CallbackQuery):
+    text, kb = await tester_screen(int(c.data.split(":")[2]))
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:tc:"))
+async def cb_toggle(c: CallbackQuery):
+    _, _, uid, cid = c.data.split(":")
+    uid, cid = int(uid), int(cid)
+    has = await q("SELECT 1 AS x FROM tester_cats WHERE user_id=? AND cat_id=?", (uid, cid), one=True)
+    if has:
+        await q("DELETE FROM tester_cats WHERE user_id=? AND cat_id=?", (uid, cid), commit=True)
+    else:
+        await q("INSERT OR IGNORE INTO tester_cats(user_id, cat_id) VALUES(?,?)", (uid, cid), commit=True)
+    text, kb = await tester_screen(uid)
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:tdel:"))
+async def cb_tdel(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    t = await q("SELECT name FROM testers WHERE user_id=?", (uid,), one=True)
+    name = escape(t["name"]) if t else str(uid)
+    await show(c, f"Удалить тестера <b>{name}</b>?", yes_no(f"a:tdely:{uid}", f"a:t:{uid}"))
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:tdely:"))
+async def cb_tdely(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    await q("DELETE FROM tester_cats WHERE user_id=?", (uid,), commit=True)
+    await q("DELETE FROM testers WHERE user_id=?", (uid,), commit=True)
+    text, kb = await testers_screen()
+    await show(c, "🗑 Тестер удалён.\n\n" + text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:tadd")
+async def cb_tadd(c: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.tester_id)
+    await show(
+        c,
+        "➕ <b>Новый тестер</b>\nПришли его Telegram ID (число) или перешли сюда любое его сообщение.\n\n"
+        "ID можно узнать у @userinfobot.",
+        kb_back("a:x", "❌ Отмена"),
+    )
+    await c.answer()
+
+
+@admin_router.message(AdminStates.tester_id)
+async def msg_tester(m: Message, state: FSMContext):
+    if m.text and m.text.startswith("/"):
+        await state.clear()
+        raise SkipHandler
+    uid = None
+    origin = getattr(m, "forward_origin", None)
+    if origin is not None and getattr(origin, "type", None) == "user":
+        uid = origin.sender_user.id
+    elif getattr(m, "forward_from", None):
+        uid = m.forward_from.id
+    elif m.text and m.text.strip().lstrip("-").isdigit():
+        uid = int(m.text.strip())
+    if not uid:
+        return await m.answer(
+            "Не понял. Пришли числовой ID или перешли сообщение человека "
+            "(если у него скрыты пересылки, пришли ID)."
+        )
+    known = True
+    try:
+        chat = await m.bot.get_chat(uid)
+        name = chat.full_name or str(uid)
+    except Exception:
+        name, known = str(uid), False
+    await q(
+        "INSERT INTO testers(user_id, name) VALUES(?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
+        (uid, name),
+        commit=True,
+    )
+    await state.clear()
+    text, kb = await tester_screen(uid)
+    if not known:
+        text += "\n\n⚠️ Имя не определилось: он ещё не нажимал /start у бота. Пока не нажмёт, заявки ему не придут."
+    await m.answer("✅ Тестер добавлен.\n\n" + text, reply_markup=kb)
+
+
+# ----- категории -----
+@admin_router.callback_query(F.data == "a:cs")
+async def cb_cats(c: CallbackQuery):
+    text, kb = await cats_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:c:"))
+async def cb_cat(c: CallbackQuery):
+    text, kb = await cat_screen(int(c.data.split(":")[2]))
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:cadd")
+async def cb_cadd(c: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.cat_new)
+    await show(
+        c,
+        "➕ <b>Новая категория</b>\nПришли название. Смайлик в начале можно добавить сам, "
+        "например: <code>⚡ Реакция</code>",
+        kb_back("a:x", "❌ Отмена"),
+    )
+    await c.answer()
+
+
+@admin_router.message(AdminStates.cat_new)
+async def msg_cat_new(m: Message, state: FSMContext):
+    name = await get_text(m, state)
+    if name is None:
+        return
+    name = name[:40]
+    if await cat_by_name(name):
+        return await m.answer("Такая категория уже есть. Пришли другое название.")
+    await q("INSERT INTO categories(name) VALUES(?)", (name,), commit=True)
+    await state.clear()
+    text, kb = await cats_screen()
+    await m.answer(f"✅ Категория «{escape(name)}» добавлена.\n\n" + text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data.startswith("a:cren:"))
+async def cb_cren(c: CallbackQuery, state: FSMContext):
+    cid = int(c.data.split(":")[2])
+    await state.set_state(AdminStates.cat_rename)
+    await state.update_data(cid=cid)
+    await show(c, "✏️ Пришли новое название категории (можно со смайликом).", kb_back(f"a:c:{cid}", "❌ Отмена"))
+    await c.answer()
+
+
+@admin_router.message(AdminStates.cat_rename)
+async def msg_cat_rename(m: Message, state: FSMContext):
+    name = await get_text(m, state)
+    if name is None:
+        return
+    name = name[:40]
+    cid = (await state.get_data()).get("cid")
+    other = await cat_by_name(name)
+    if other and other["id"] != cid:
+        return await m.answer("Такая категория уже есть. Пришли другое название.")
+    await q("UPDATE categories SET name=? WHERE id=?", (name, cid), commit=True)
+    await state.clear()
+    text, kb = await cat_screen(cid)
+    await m.answer("✅ Переименовано.\n\n" + text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data.startswith("a:cdel:"))
+async def cb_cdel(c: CallbackQuery):
+    cid = int(c.data.split(":")[2])
+    cat = await q("SELECT name FROM categories WHERE id=?", (cid,), one=True)
+    name = escape(cat["name"]) if cat else "?"
+    await show(
+        c,
+        f"Удалить категорию <b>{name}</b>?\nАктивные заявки в ней будут отменены, "
+        f"а ранги пропадут из /profile.",
+        yes_no(f"a:cdely:{cid}", f"a:c:{cid}"),
+    )
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:cdely:"))
+async def cb_cdely(c: CallbackQuery):
+    cid = int(c.data.split(":")[2])
+    await q(
+        "UPDATE requests SET status='cancelled' WHERE cat_id=? AND status IN ('pending','accepted')",
+        (cid,),
+        commit=True,
+    )
+    await q("DELETE FROM tester_cats WHERE cat_id=?", (cid,), commit=True)
+    await q("DELETE FROM categories WHERE id=?", (cid,), commit=True)
+    text, kb = await cats_screen()
+    await show(c, "🗑 Категория удалена.\n\n" + text, kb)
+    await c.answer()
+
+
+# ----- статистика и заявки -----
+@admin_router.callback_query(F.data == "a:st")
+async def cb_stats(c: CallbackQuery):
+    text, kb = await stats_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:rq")
+async def cb_requests(c: CallbackQuery):
+    text, kb = await requests_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:rc:"))
+async def cb_req_close(c: CallbackQuery):
+    req_id = int(c.data.split(":")[2])
+    req = await q("SELECT * FROM requests WHERE id=?", (req_id,), one=True)
+    if req and req["status"] in ("pending", "accepted"):
+        await q("UPDATE requests SET status='cancelled' WHERE id=?", (req_id,), commit=True)
+        for uid in (req["player_id"], req["tester_id"]):
+            try:
+                await c.bot.send_message(uid, f"🚫 Заявка #{req_id} закрыта администратором.")
+            except Exception:
+                pass
+    text, kb = await requests_screen()
+    await show(c, text, kb)
+    await c.answer("Закрыто")
+
+
+# ----- рассылка -----
+@admin_router.callback_query(F.data == "a:bc")
+async def cb_bc(c: CallbackQuery, state: FSMContext):
+    n = (await q("SELECT COUNT(*) AS n FROM users", one=True))["n"]
+    await state.set_state(AdminStates.broadcast)
+    await show(
+        c,
+        f"📢 <b>Рассылка</b>\nПришли текст, и я покажу превью. Получат все, кто запускал бота ({n}).",
+        kb_back("a:x", "❌ Отмена"),
+    )
+    await c.answer()
+
+
+@admin_router.message(AdminStates.broadcast)
+async def msg_broadcast(m: Message, state: FSMContext):
+    text = await get_text(m, state)
+    if text is None:
+        return
+    await state.update_data(text=text)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📤 Отправить всем", callback_data="a:bcok")
+    kb.button(text="❌ Отмена", callback_data="a:x")
+    kb.adjust(1)
+    await m.answer(f"Превью:\n\n📢 {escape(text)}", reply_markup=kb.as_markup())
+
+
+@admin_router.callback_query(F.data == "a:bcok")
+async def cb_bc_send(c: CallbackQuery, state: FSMContext):
+    text = (await state.get_data()).get("text")
+    await state.clear()
+    if not text:
+        await c.answer("Нет текста для рассылки", show_alert=True)
+        return
+    users = await q("SELECT user_id FROM users")
+    await c.answer()
+    await show(c, f"📤 Отправляю {len(users)} пользователям...")
+    ok = fail = 0
+    for u in users:
+        try:
+            await c.bot.send_message(u["user_id"], f"📢 {escape(text)}")
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await show(c, f"📢 Рассылка завершена.\nДоставлено: {ok}\nНе доставлено: {fail}", kb_back())
+
+
 # ---------- Запуск ----------
 async def main():
     if not BOT_TOKEN:
@@ -468,6 +998,7 @@ async def main():
     await init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+    dp.include_router(admin_router)
     dp.include_router(router)
     await dp.start_polling(bot)
 
