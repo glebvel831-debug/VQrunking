@@ -1,7 +1,7 @@
 """
 Телеграм-бот для тир-тестов Fortnite.
 
-Установка:  pip install aiogram aiosqlite
+Установка:  pip install aiogram
 Запуск:     BOT_TOKEN=123:ABC ADMIN_IDS=11111,22222 python tier_bot.py
 
 Как работает:
@@ -26,7 +26,7 @@ import logging
 import os
 from html import escape
 
-import aiosqlite
+import sqlite3
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -46,49 +46,62 @@ router = Router()
 
 
 # ---------- База данных ----------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS categories(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS testers(
+    user_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tester_cats(
+    user_id INTEGER NOT NULL,
+    cat_id INTEGER NOT NULL,
+    PRIMARY KEY(user_id, cat_id)
+);
+CREATE TABLE IF NOT EXISTS requests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id INTEGER NOT NULL,
+    player_name TEXT NOT NULL,
+    tester_id INTEGER NOT NULL,
+    cat_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    grade TEXT,
+    created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def _init_db_sync():
+    con = sqlite3.connect(DB_PATH)
+    con.executescript(SCHEMA)
+    for name in DEFAULT_CATEGORIES:
+        con.execute("INSERT OR IGNORE INTO categories(name) VALUES(?)", (name,))
+    con.commit()
+    con.close()
+
+
 async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS categories(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS testers(
-                user_id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS tester_cats(
-                user_id INTEGER NOT NULL,
-                cat_id INTEGER NOT NULL,
-                PRIMARY KEY(user_id, cat_id)
-            );
-            CREATE TABLE IF NOT EXISTS requests(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                player_id INTEGER NOT NULL,
-                player_name TEXT NOT NULL,
-                tester_id INTEGER NOT NULL,
-                cat_id INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                grade TEXT,
-                created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        for name in DEFAULT_CATEGORIES:
-            await db.execute("INSERT OR IGNORE INTO categories(name) VALUES(?)", (name,))
-        await db.commit()
+    await asyncio.to_thread(_init_db_sync)
+
+
+def _q_sync(sql, args, one, commit):
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        cur = con.execute(sql, args)
+        if commit:
+            con.commit()
+            return cur.lastrowid
+        rows = cur.fetchall()
+        return (rows[0] if rows else None) if one else rows
+    finally:
+        con.close()
 
 
 async def q(sql, args=(), one=False, commit=False):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(sql, args)
-        if commit:
-            await db.commit()
-            return cur.lastrowid
-        rows = await cur.fetchall()
-        return (rows[0] if rows else None) if one else rows
+    return await asyncio.to_thread(_q_sync, sql, args, one, commit)
 
 
 # ---------- Утилиты ----------
