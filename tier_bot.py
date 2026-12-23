@@ -10,6 +10,9 @@
 3. Тестер получает заявку, принимает её, вы играете.
 4. Тестер нажимает "Выставить оценку" и выбирает ранг от F до S+.
 5. Игрок получает результат, /profile показывает его ранги.
+6. Когда пройдены все категории, бот определяет подходящую роль в команде (/role).
+7. В группах, где бот админ с правом "Управление тегами", игрокам ставится тег
+   рядом с ником: средний ранг и роль, например "S | IGL" (/tag обновляет вручную).
 
 Админ-панель: команда /admin (всё делается кнопками).
 
@@ -26,6 +29,7 @@
 import asyncio
 import logging
 import os
+import time
 from html import escape
 
 import sqlite3
@@ -37,7 +41,14 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.methods import SetChatMemberTag
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -72,6 +83,73 @@ RANK_EMOJI = {"F": "🪨", "E": "🥉", "D": "🥈", "C": "✅", "B": "💎", "A
 def rank_icon(grade: str) -> str:
     return RANK_EMOJI.get(grade, "🏅")
 
+# ---------- Роли в команде ----------
+# Ключи в "w" это названия категорий БЕЗ смайликов и в нижнем регистре.
+# Число = насколько категория важна для роли. Меняй под себя.
+ROLE_CATS = [
+    "аим", "фри билд", "пис контроль", "эдиты",
+    "бокс пвп", "понимание игры", "нерв контроль", "работа в команде",
+]
+
+ROLES = {
+    "igl": {
+        "icon": "🧠", "name": "IGL (In-Game Leader)",
+        "desc": "Лидер команды. Решает, куда двигаться, когда начинать файты и ротироваться, "
+                "какую позицию занять и как действовать в эндгейме, и даёт тиммейтам чёткие коллы.",
+        "w": {"понимание игры": 4, "работа в команде": 3, "нерв контроль": 2, "пис контроль": 1},
+    },
+    "entry": {
+        "icon": "⚔️", "name": "Entry Fragger (Entry)",
+        "desc": "Первый атакующий. Начинает файты, создаёт давление и открывает противников. "
+                "Важны механика, реакция и уверенность в файтах.",
+        "w": {"аим": 3, "бокс пвп": 3, "эдиты": 2, "нерв контроль": 2},
+    },
+    "main": {
+        "icon": "🎯", "name": "Main Fragger",
+        "desc": "Основной по устранениям. Использует ошибки соперников, наносит главный урон "
+                "и реализует преимущество, созданное тиммейтами.",
+        "w": {"аим": 3, "бокс пвп": 3, "пис контроль": 2, "понимание игры": 2, "эдиты": 1},
+    },
+    "second": {
+        "icon": "🔫", "name": "Secondary Fragger (2nd Fragger)",
+        "desc": "Второй атакующий. Поддерживает Main Fragger, добавляет урон, следит за врагами "
+                "и помогает добивать.",
+        "w": {"аим": 2, "бокс пвп": 2, "работа в команде": 2, "эдиты": 1, "пис контроль": 1},
+    },
+    "support": {
+        "icon": "🛟", "name": "Support",
+        "desc": "Поддержка команды. Следит за ресурсами и здоровьем тиммейтов, передаёт информацию, "
+                "помогает в файтах и усиливает решения IGL.",
+        "w": {"работа в команде": 3, "понимание игры": 2, "нерв контроль": 1, "аим": 1},
+    },
+    "tarper": {
+        "icon": "🏗", "name": "Tarper",
+        "desc": "Строит туннели и безопасно ведёт команду через эндгейм, прокладывает путь через зону "
+                "и следит за расходом материалов.",
+        "w": {"фри билд": 4, "пис контроль": 2, "понимание игры": 1, "нерв контроль": 1},
+    },
+    "anchor": {
+        "icon": "⚓", "name": "Anchor",
+        "desc": "Держит позицию и прикрывает команду. Контролирует пространство, следит, чтобы никто "
+                "не потерял позицию, и даёт стабильность.",
+        "w": {"пис контроль": 3, "нерв контроль": 3, "понимание игры": 2, "работа в команде": 1},
+    },
+    "scout": {
+        "icon": "🔭", "name": "Scout",
+        "desc": "Разведчик. Собирает информацию о противниках и обстановке, ищет безопасные маршруты "
+                "и передаёт всё IGL.",
+        "w": {"понимание игры": 3, "работа в команде": 2, "фри билд": 1, "нерв контроль": 1},
+    },
+    # У Flex нет весов: он выигрывает, когда навыки ровные по всем категориям
+    "flex": {
+        "icon": "🔄", "name": "Flex Player (Flex)",
+        "desc": "Универсал. Может играть Support, Fragger или Tarper в зависимости от ситуации. "
+                "У тебя ровный уровень во всех категориях.",
+        "w": {},
+    },
+}
+
+
 router = Router()
 
 
@@ -102,6 +180,11 @@ CREATE TABLE IF NOT EXISTS requests(
 );
 CREATE TABLE IF NOT EXISTS users(
     user_id INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS groups(
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    can_tags INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -171,6 +254,169 @@ async def categories_kb() -> InlineKeyboardMarkup | None:
         kb.button(text=c["name"], callback_data=f"cat:{c['id']}")
     kb.adjust(2)
     return kb.as_markup()
+
+
+# ---------- Определение роли ----------
+async def role_status(player_id: int):
+    """Возвращает ({ключ: (название, ранг)}, [названия непройденных категорий])."""
+    rows = await q(
+        """SELECT r.cat_id, r.grade FROM requests r
+           WHERE r.player_id=? AND r.status='done' ORDER BY r.id DESC""",
+        (player_id,),
+    )
+    latest = {}
+    for r in rows:
+        latest.setdefault(r["cat_id"], r["grade"])
+    grades, missing = {}, []
+    for c in await q("SELECT * FROM categories ORDER BY id"):
+        key = _norm(c["name"])
+        if key not in ROLE_CATS:
+            continue
+        g = latest.get(c["id"])
+        if g in RANKS:
+            grades[key] = (c["name"], g)
+        else:
+            missing.append(c["name"])
+    return grades, missing
+
+
+def rank_roles(grades):
+    """Роли по убыванию совпадения: [(id_роли, балл 0..1), ...]."""
+    top = len(RANKS) - 1
+    norm = {k: RANKS.index(g) / top for k, (_, g) in grades.items()}
+    scores = {}
+    for rid, role in ROLES.items():
+        if rid == "flex":
+            continue
+        used = {k: v for k, v in role["w"].items() if k in norm}
+        scores[rid] = sum(norm[k] * v for k, v in used.items()) / sum(used.values()) if used else 0.0
+    vals = list(norm.values())
+    scores["flex"] = (sum(vals) / len(vals)) * (1 - (max(vals) - min(vals)))
+    return sorted(scores.items(), key=lambda kv: (kv[1], kv[0] == "flex"), reverse=True)
+
+
+def build_role_report(grades) -> str:
+    ranked = rank_roles(grades)
+
+    medals = ["🥇", "🥈", "🥉"]
+    best_id, best_score = ranked[0]
+    best = ROLES[best_id]
+    lines = [
+        "🎭 <b>Твоя роль в команде</b>",
+        "",
+        f"{medals[0]} {best['icon']} <b>{best['name']}</b>, совпадение {round(best_score * 100)}%",
+        f"<i>{best['desc']}</i>",
+        "",
+        "<b>Также подойдут:</b>",
+    ]
+    for medal, (rid, sc) in zip(medals[1:], ranked[1:3]):
+        r = ROLES[rid]
+        lines.append(f"{medal} {r['icon']} {r['name']}, {round(sc * 100)}%")
+
+    order = sorted(grades.values(), key=lambda ng: RANKS.index(ng[1]), reverse=True)
+    lines += ["", "💪 <b>Сильные стороны:</b> " + ", ".join(f"{escape(n)} ({g})" for n, g in order[:2])]
+    if RANKS.index(order[-1][1]) < RANKS.index(order[0][1]):
+        lines.append(f"📈 <b>Что подтянуть:</b> {escape(order[-1][0])} ({order[-1][1]})")
+    lines += [
+        "",
+        "ℹ️ Роли в Fortnite не строгие: один игрок может совмещать несколько "
+        "(например, IGL + Tarper или Entry + Main Fragger).",
+    ]
+    return "\n".join(lines)
+
+
+async def role_report(player_id: int):
+    """Текст с ролью или None, если пройдены не все категории."""
+    grades, missing = await role_status(player_id)
+    if missing or not grades:
+        return None
+    return build_role_report(grades)
+
+
+async def role_section(player_id: int) -> str:
+    """Блок для /profile: роль или подсказка, что осталось пройти."""
+    grades, missing = await role_status(player_id)
+    if not grades and not missing:
+        return ""
+    if missing:
+        return ("\n\n🎭 Роль определится, когда пройдёшь все категории.\nОсталось: "
+                + ", ".join(escape(n) for n in missing))
+    return "\n\n" + build_role_report(grades)
+
+
+# ---------- Средний ранг ----------
+async def avg_rank_info(player_id: int):
+    """(средний ранг, сколько категорий пройдено, всего категорий) или None."""
+    rows = await q(
+        """SELECT r.cat_id, r.grade FROM requests r
+           JOIN categories c ON c.id = r.cat_id
+           WHERE r.player_id=? AND r.status='done' ORDER BY r.id DESC""",
+        (player_id,),
+    )
+    latest = {}
+    for r in rows:
+        latest.setdefault(r["cat_id"], r["grade"])
+    grades = [g for g in latest.values() if g in RANKS]
+    if not grades:
+        return None
+    avg = sum(RANKS.index(g) for g in grades) / len(grades)
+    grade = RANKS[min(int(avg + 0.5), len(RANKS) - 1)]
+    total = (await q("SELECT COUNT(*) AS n FROM categories", one=True))["n"]
+    return grade, len(grades), total
+
+
+async def avg_rank_line(player_id: int) -> str:
+    """Строка со средним рангом по последним оценкам во всех пройденных категориях."""
+    info = await avg_rank_info(player_id)
+    if not info:
+        return ""
+    grade, n, total = info
+    return f"📊 Средний ранг: {rank_icon(grade)} <b>{grade}</b> (категорий пройдено: {n} из {total})"
+
+
+# ---------- Теги в группах ----------
+# Тег рядом с ником в группе: до 16 символов, без смайликов. Пример: "S | IGL"
+ROLE_SHORT = {
+    "igl": "IGL", "entry": "Entry", "main": "Main", "second": "2nd", "support": "Support",
+    "tarper": "Tarper", "anchor": "Anchor", "scout": "Scout", "flex": "Flex",
+}
+TAG_RECHECK = 3600  # как часто (сек) перепроверять тег игрока, когда он пишет в группе
+_tag_checked = {}
+
+
+async def player_tag(player_id: int):
+    info = await avg_rank_info(player_id)
+    if not info:
+        return None
+    tag = info[0]
+    grades, missing = await role_status(player_id)
+    if grades and not missing:
+        tag = f"{tag} | {ROLE_SHORT.get(rank_roles(grades)[0][0], '')}".rstrip(" |")
+    return tag[:16]
+
+
+async def apply_tag(bot: Bot, chat_id: int, user_id: int, tag: str) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        if member.status not in ("member", "restricted"):
+            return False  # не в группе, либо админ/владелец (им бот тег не ставит)
+        await bot(SetChatMemberTag(chat_id=chat_id, user_id=user_id, tag=tag))
+        return True
+    except Exception as e:
+        logging.info("тег не поставлен (%s, %s): %s", chat_id, user_id, e)
+        return False
+
+
+async def sync_player_tags(bot: Bot, player_id: int) -> int:
+    """Ставит игроку актуальный тег во всех группах, где у бота есть на это право."""
+    tag = await player_tag(player_id)
+    if not tag:
+        return 0
+    n = 0
+    for g in await q("SELECT chat_id FROM groups WHERE can_tags=1"):
+        if await apply_tag(bot, g["chat_id"], player_id, tag):
+            n += 1
+    return n
 
 
 # ---------- Игрок ----------
@@ -309,7 +555,56 @@ async def profile(m: Message):
     for r in rows:
         latest.setdefault(r["name"], r["grade"])
     lines = [f"{escape(n)}: {rank_icon(g)} <b>{g}</b>" for n, g in latest.items()]
-    await m.answer("🏆 <b>Твои ранги</b>\n" + "\n".join(lines))
+    text = "🏆 <b>Твои ранги</b>\n" + "\n".join(lines)
+    text += "\n\n" + await avg_rank_line(m.from_user.id)
+    text += await role_section(m.from_user.id)
+    await m.answer(text)
+
+
+@router.message(Command("tag"))
+async def tag_cmd(m: Message):
+    tag = await player_tag(m.from_user.id)
+    if not tag:
+        return await m.answer("Сначала пройди хотя бы один тир-тест: /start")
+    n = await sync_player_tags(m.bot, m.from_user.id)
+    if n:
+        return await m.answer(f"🏷 Твой тег «{escape(tag)}» обновлён в группах: {n}.")
+    await m.answer(
+        f"Твой тег: «{escape(tag)}».\nПоставить его пока негде: бот должен быть админом группы "
+        f"с правом управлять тегами, а ты обычным участником (не админом)."
+    )
+
+
+@router.my_chat_member()
+async def bot_membership(u: ChatMemberUpdated):
+    """Запоминаем группы, куда добавили бота, и есть ли у него право ставить теги."""
+    if u.chat.type not in ("group", "supergroup"):
+        return
+    new = u.new_chat_member
+    if new.status in ("administrator", "member", "restricted"):
+        can = 1 if new.status == "administrator" and getattr(new, "can_manage_tags", True) is not False else 0
+        await q(
+            "INSERT INTO groups(chat_id, title, can_tags) VALUES(?,?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, can_tags=excluded.can_tags",
+            (u.chat.id, u.chat.title or str(u.chat.id), can),
+            commit=True,
+        )
+    else:
+        await q("DELETE FROM groups WHERE chat_id=?", (u.chat.id,), commit=True)
+
+
+@router.message(Command("role"))
+async def role_cmd(m: Message):
+    grades, missing = await role_status(m.from_user.id)
+    if not grades and not missing:
+        return await m.answer("Роли сейчас не настроены.")
+    if missing:
+        return await m.answer(
+            "🎭 Роль определится, когда пройдёшь все категории.\nОсталось: "
+            + ", ".join(escape(n) for n in missing)
+            + "\n\nНачать: /start"
+        )
+    await m.answer(build_role_report(grades))
 
 
 # ---------- Тестер ----------
@@ -397,10 +692,18 @@ async def set_rank(c: CallbackQuery):
         await c.bot.send_message(
             req["player_id"],
             f"🏆 <b>Твой результат тир-теста</b>\n\nКатегория: <b>{cat_name}</b>\nРанг: {rank_icon(grade)} <b>{grade}</b>\n\n"
+            f"{await avg_rank_line(req['player_id'])}\n\n"
             f"Все ранги: /profile",
         )
+        report = await role_report(req["player_id"])
+        if report:
+            await c.bot.send_message(req["player_id"], report)
     except Exception:
         pass
+    try:
+        await sync_player_tags(c.bot, req["player_id"])
+    except Exception:
+        logging.exception("не удалось обновить теги")
     await c.answer()
 
 
@@ -573,6 +876,7 @@ def home_screen():
     kb.button(text="📊 Статистика", callback_data="a:st")
     kb.button(text="📋 Заявки", callback_data="a:rq")
     kb.button(text="📢 Рассылка", callback_data="a:bc")
+    kb.button(text="🏷 Теги в группах", callback_data="a:tg")
     kb.adjust(2)
     return "🛠 <b>Админ-панель</b>\nВыбери раздел:", kb.as_markup()
 
@@ -943,6 +1247,54 @@ async def cb_req_close(c: CallbackQuery):
     await c.answer("Закрыто")
 
 
+# ----- теги в группах -----
+async def tags_screen():
+    groups = await q("SELECT * FROM groups ORDER BY title")
+    lines = [
+        "🏷 <b>Теги в группах</b>",
+        "Бот ставит игрокам тег рядом с ником: средний ранг и роль, например «S | IGL».",
+        "",
+    ]
+    if groups:
+        for g in groups:
+            lines.append(
+                f"✅ {escape(g['title'])}" if g["can_tags"]
+                else f"⚠️ {escape(g['title'])} (у бота нет права управлять тегами)"
+            )
+    else:
+        lines.append("Бот пока не добавлен ни в одну группу.")
+    lines += [
+        "",
+        "Чтобы теги работали: добавь бота в группу админом с правом «Управление тегами». "
+        "Тег ставится только обычным участникам, админам и владельцу нет.",
+    ]
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Обновить теги всем", callback_data="a:tgs")
+    kb.button(text="⬅️ Назад", callback_data="a:home")
+    kb.adjust(1)
+    return "\n".join(lines), kb.as_markup()
+
+
+@admin_router.callback_query(F.data == "a:tg")
+async def cb_tags(c: CallbackQuery):
+    text, kb = await tags_screen()
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:tgs")
+async def cb_tags_sync(c: CallbackQuery):
+    await c.answer()
+    players = await q("SELECT DISTINCT player_id FROM requests WHERE status='done'")
+    await show(c, f"🔄 Обновляю теги ({len(players)} игроков)...")
+    total = 0
+    for p in players:
+        total += await sync_player_tags(c.bot, p["player_id"])
+        await asyncio.sleep(0.05)
+    text, kb = await tags_screen()
+    await show(c, f"✅ Готово. Тегов поставлено: {total}\n\n" + text, kb)
+
+
 # ----- рассылка -----
 @admin_router.callback_query(F.data == "a:bc")
 async def cb_bc(c: CallbackQuery, state: FSMContext):
@@ -988,6 +1340,22 @@ async def cb_bc_send(c: CallbackQuery, state: FSMContext):
             fail += 1
         await asyncio.sleep(0.05)
     await show(c, f"📢 Рассылка завершена.\nДоставлено: {ok}\nНе доставлено: {fail}", kb_back())
+
+
+@router.message(F.chat.type.in_({"group", "supergroup"}), F.from_user)
+async def group_autotag(m: Message):
+    """Когда игрок пишет в группе, проверяем (не чаще раза в час), стоит ли у него тег."""
+    key = (m.chat.id, m.from_user.id)
+    now = time.time()
+    if now - _tag_checked.get(key, 0) < TAG_RECHECK:
+        return
+    _tag_checked[key] = now
+    g = await q("SELECT can_tags FROM groups WHERE chat_id=?", (m.chat.id,), one=True)
+    if not g or not g["can_tags"]:
+        return
+    tag = await player_tag(m.from_user.id)
+    if tag:
+        await apply_tag(m.bot, m.chat.id, m.from_user.id, tag)
 
 
 # ---------- Запуск ----------
