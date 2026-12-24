@@ -44,6 +44,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.methods import SetChatMemberTag
 from aiogram.types import (
     CallbackQuery,
+    BotCommand,
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -253,6 +254,7 @@ async def categories_kb() -> InlineKeyboardMarkup | None:
     for c in cats:
         kb.button(text=c["name"], callback_data=f"cat:{c['id']}")
     kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="⬅️ В меню", callback_data="home"))
     return kb.as_markup()
 
 
@@ -442,16 +444,17 @@ async def admin_denied(m: Message):
 async def start(m: Message, state: FSMContext):
     await state.clear()
     await q("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (m.from_user.id,), commit=True)
-    kb = await categories_kb()
-    if not kb:
-        return await m.answer("Категорий пока нет. Админ ещё не настроил бота.")
-    await m.answer("🎮 <b>Тир-тест Fortnite</b>\nВыбери категорию:", reply_markup=kb)
+    text, kb = await main_menu(m.from_user.id)
+    await m.answer(text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "menu")
 async def back_menu(c: CallbackQuery):
     kb = await categories_kb()
-    await c.message.edit_text("🎮 <b>Тир-тест Fortnite</b>\nВыбери категорию:", reply_markup=kb)
+    if not kb:
+        await c.message.edit_text("Категорий пока нет. Админ ещё не настроил бота.", reply_markup=kb_back("home", "⬅️ В меню"))
+    else:
+        await c.message.edit_text("🎮 <b>Выбери категорию:</b>", reply_markup=kb)
     await c.answer()
 
 
@@ -553,44 +556,52 @@ async def cancel_req(c: CallbackQuery):
     await c.answer()
 
 
-@router.message(Command("profile"))
-async def profile(m: Message):
+async def profile_text(uid: int) -> str:
     rows = await q(
         """SELECT c.name, r.grade FROM requests r
            JOIN categories c ON c.id = r.cat_id
            WHERE r.player_id=? AND r.status='done'
            ORDER BY r.id DESC""",
-        (m.from_user.id,),
+        (uid,),
     )
     if not rows:
-        return await m.answer("У тебя пока нет результатов. Жми /start и пройди тир-тест!")
+        return "У тебя пока нет результатов. Нажми «Пройти тир-тест» в меню."
     latest = {}
     for r in rows:
         latest.setdefault(r["name"], r["grade"])
     lines = [f"{escape(n)}: {rank_icon(g)} <b>{g}</b>" for n, g in latest.items()]
     text = "🏆 <b>Твои ранги</b>\n" + "\n".join(lines)
-    text += "\n\n" + await avg_rank_line(m.from_user.id)
-    text += await role_section(m.from_user.id)
-    await m.answer(text)
+    text += "\n\n" + await avg_rank_line(uid)
+    text += await role_section(uid)
+    return text
+
+
+@router.message(Command("profile"))
+async def profile(m: Message):
+    await m.answer(await profile_text(m.from_user.id))
+
+
+async def tag_text(bot: Bot, uid: int, chat=None) -> str:
+    if chat is not None and chat.type in ("group", "supergroup"):
+        try:
+            await ensure_group(bot, chat)
+        except Exception:
+            pass
+    tag = await player_tag(uid)
+    if not tag:
+        return "Сначала пройди хотя бы один тир-тест."
+    n = await sync_player_tags(bot, uid)
+    if n:
+        return f"🏷 Твой тег «{escape(tag)}» обновлён в группах: {n}."
+    return (
+        f"🏷 Твой тег: «{escape(tag)}».\nПоставить его пока негде: бот должен быть админом группы "
+        f"с правом управлять тегами, а ты обычным участником (не админом)."
+    )
 
 
 @router.message(Command("tag"))
 async def tag_cmd(m: Message):
-    if m.chat.type in ("group", "supergroup"):
-        try:
-            await ensure_group(m.bot, m.chat)
-        except Exception:
-            pass
-    tag = await player_tag(m.from_user.id)
-    if not tag:
-        return await m.answer("Сначала пройди хотя бы один тир-тест: /start")
-    n = await sync_player_tags(m.bot, m.from_user.id)
-    if n:
-        return await m.answer(f"🏷 Твой тег «{escape(tag)}» обновлён в группах: {n}.")
-    await m.answer(
-        f"Твой тег: «{escape(tag)}».\nПоставить его пока негде: бот должен быть админом группы "
-        f"с правом управлять тегами, а ты обычным участником (не админом)."
-    )
+    await m.answer(await tag_text(m.bot, m.from_user.id, m.chat))
 
 
 @router.message(Command("tagcheck"))
@@ -655,18 +666,137 @@ async def bot_membership(u: ChatMemberUpdated):
         await q("DELETE FROM groups WHERE chat_id=?", (u.chat.id,), commit=True)
 
 
-@router.message(Command("role"))
-async def role_cmd(m: Message):
-    grades, missing = await role_status(m.from_user.id)
+async def role_text(uid: int) -> str:
+    grades, missing = await role_status(uid)
     if not grades and not missing:
-        return await m.answer("Роли сейчас не настроены.")
+        return "Роли сейчас не настроены."
     if missing:
-        return await m.answer(
+        return (
             "🎭 Роль определится, когда пройдёшь все категории.\nОсталось: "
             + ", ".join(escape(n) for n in missing)
-            + "\n\nНачать: /start"
         )
-    await m.answer(build_role_report(grades))
+    return build_role_report(grades)
+
+
+@router.message(Command("role"))
+async def role_cmd(m: Message):
+    await m.answer(await role_text(m.from_user.id))
+
+
+# ---------- Главное меню ----------
+HELP_TEXT = (
+    "ℹ️ <b>Как это работает</b>\n\n"
+    "1. Нажми «Пройти тир-тест» и выбери категорию.\n"
+    "2. Выбери тестера из списка.\n"
+    "3. Тестер принимает заявку, вы играете, и он выставляет ранг от F до S+.\n"
+    "4. Когда пройдёшь все категории, бот определит твою роль в команде.\n"
+    "5. В группах, где есть бот, рядом с ником появится тег: средний ранг и роль.\n\n"
+    "Команды: /start (меню), /profile, /role, /tag"
+)
+
+
+async def main_menu(uid: int):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎮 Пройти тир-тест", callback_data="menu")
+    kb.button(text="🏆 Мой профиль", callback_data="me:profile")
+    kb.button(text="🎭 Моя роль", callback_data="me:role")
+    kb.button(text="🏷 Мой тег", callback_data="me:tag")
+    kb.button(text="📋 Мои заявки", callback_data="me:reqs")
+    kb.button(text="ℹ️ Помощь", callback_data="me:help")
+    if await q("SELECT 1 AS x FROM testers WHERE user_id=?", (uid,), one=True):
+        kb.button(text="📥 Заявки мне (я тестер)", callback_data="me:inbox")
+    if is_admin(uid):
+        kb.button(text="🛠 Админ-панель", callback_data="a:home")
+    kb.adjust(1, 2, 2, 1)
+    text = "🎮 <b>Тир-тест Fortnite</b>\n"
+    line = await avg_rank_line(uid)
+    if line:
+        text += "\n" + line + "\n"
+    text += "\nВыбери действие:"
+    return text, kb.as_markup()
+
+
+async def my_requests_screen(uid: int):
+    rows = await q(
+        """SELECT r.*, c.name AS cname, t.name AS tname FROM requests r
+           LEFT JOIN categories c ON c.id = r.cat_id
+           LEFT JOIN testers t ON t.user_id = r.tester_id
+           WHERE r.player_id=? ORDER BY r.id DESC LIMIT 8""",
+        (uid,),
+    )
+    if not rows:
+        return "📋 У тебя пока нет заявок.", kb_back("home", "⬅️ В меню")
+    words = {"pending": "ждёт ответа", "accepted": "идёт тест", "done": "завершено",
+             "declined": "отклонена", "cancelled": "отменена"}
+    lines = ["📋 <b>Мои заявки</b>"]
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        grade = f" · {rank_icon(r['grade'])} <b>{r['grade']}</b>" if r["grade"] else ""
+        lines.append(
+            f"{STATUS_EMOJI.get(r['status'], '•')} {escape(r['cname'] or '—')} → "
+            f"{escape(r['tname'] or str(r['tester_id']))}: {words.get(r['status'], r['status'])}{grade}"
+        )
+        if r["status"] == "pending":
+            kb.button(text=f"🚫 Отменить #{r['id']}", callback_data=f"cancel:{r['id']}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="⬅️ В меню", callback_data="home"))
+    return "\n".join(lines), kb.as_markup()
+
+
+async def tester_inbox_screen(uid: int):
+    rows = await q(
+        """SELECT r.*, c.name AS cname FROM requests r
+           LEFT JOIN categories c ON c.id = r.cat_id
+           WHERE r.tester_id=? AND r.status IN ('pending','accepted') ORDER BY r.id""",
+        (uid,),
+    )
+    if not rows:
+        return "📥 Активных заявок на тестирование нет.", kb_back("home", "⬅️ В меню")
+    lines = ["📥 <b>Заявки на тестирование</b>"]
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        lines.append(
+            f"{STATUS_EMOJI.get(r['status'], '•')} #{r['id']} {escape(r['cname'] or '—')} · "
+            f"{mention(r['player_id'], r['player_name'])}"
+        )
+        if r["status"] == "pending":
+            kb.button(text=f"✅ Принять #{r['id']}", callback_data=f"acc:{r['id']}")
+            kb.button(text=f"❌ Отклонить #{r['id']}", callback_data=f"dec:{r['id']}")
+        else:
+            kb.button(text=f"⭐ Оценить #{r['id']}", callback_data=f"rate:{r['id']}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="⬅️ В меню", callback_data="home"))
+    return "\n".join(lines), kb.as_markup()
+
+
+@router.callback_query(F.data == "home")
+async def menu_home(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await main_menu(c.from_user.id)
+    await show(c, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("me:"))
+async def menu_item(c: CallbackQuery):
+    item = c.data.split(":")[1]
+    uid = c.from_user.id
+    back = kb_back("home", "⬅️ В меню")
+    if item == "profile":
+        await show(c, await profile_text(uid), back)
+    elif item == "role":
+        await show(c, await role_text(uid), back)
+    elif item == "tag":
+        await show(c, await tag_text(c.bot, uid), back)
+    elif item == "help":
+        await show(c, HELP_TEXT, back)
+    elif item == "reqs":
+        text, kb = await my_requests_screen(uid)
+        await show(c, text, kb)
+    elif item == "inbox":
+        text, kb = await tester_inbox_screen(uid)
+        await show(c, text, kb)
+    await c.answer()
 
 
 # ---------- Тестер ----------
@@ -939,6 +1069,7 @@ def home_screen():
     kb.button(text="📋 Заявки", callback_data="a:rq")
     kb.button(text="📢 Рассылка", callback_data="a:bc")
     kb.button(text="🏷 Теги в группах", callback_data="a:tg")
+    kb.button(text="🏠 В главное меню", callback_data="home")
     kb.adjust(2)
     return "🛠 <b>Админ-панель</b>\nВыбери раздел:", kb.as_markup()
 
@@ -1431,6 +1562,15 @@ async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Главное меню"),
+            BotCommand(command="profile", description="Мои ранги и роль"),
+            BotCommand(command="role", description="Моя роль в команде"),
+            BotCommand(command="tag", description="Обновить тег в группах"),
+        ])
+    except Exception:
+        logging.exception("не удалось задать список команд")
     dp = Dispatcher()
     dp.include_router(admin_router)
     dp.include_router(router)
