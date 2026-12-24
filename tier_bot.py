@@ -407,6 +407,19 @@ async def apply_tag(bot: Bot, chat_id: int, user_id: int, tag: str) -> bool:
         return False
 
 
+async def ensure_group(bot: Bot, chat) -> int:
+    """Записывает группу в базу по текущим правам бота. 1 = теги ставить можно."""
+    me = await bot.get_chat_member(chat.id, bot.id)
+    can = 1 if me.status == "administrator" and getattr(me, "can_manage_tags", True) is not False else 0
+    await q(
+        "INSERT INTO groups(chat_id, title, can_tags) VALUES(?,?,?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, can_tags=excluded.can_tags",
+        (chat.id, chat.title or str(chat.id), can),
+        commit=True,
+    )
+    return can
+
+
 async def sync_player_tags(bot: Bot, player_id: int) -> int:
     """Ставит игроку актуальный тег во всех группах, где у бота есть на это право."""
     tag = await player_tag(player_id)
@@ -563,6 +576,11 @@ async def profile(m: Message):
 
 @router.message(Command("tag"))
 async def tag_cmd(m: Message):
+    if m.chat.type in ("group", "supergroup"):
+        try:
+            await ensure_group(m.bot, m.chat)
+        except Exception:
+            pass
     tag = await player_tag(m.from_user.id)
     if not tag:
         return await m.answer("Сначала пройди хотя бы один тир-тест: /start")
@@ -573,6 +591,50 @@ async def tag_cmd(m: Message):
         f"Твой тег: «{escape(tag)}».\nПоставить его пока негде: бот должен быть админом группы "
         f"с правом управлять тегами, а ты обычным участником (не админом)."
     )
+
+
+@router.message(Command("tagcheck"))
+async def tagcheck(m: Message):
+    """Диагностика для админа: пишет в группе, почему тег ставится или не ставится."""
+    if not is_admin(m.from_user.id):
+        return
+    if m.chat.type not in ("group", "supergroup"):
+        return await m.answer("Отправь эту команду в группе. Можно ответом на сообщение игрока.")
+    reply = m.reply_to_message
+    target = reply.from_user if reply and reply.from_user else m.from_user
+    lines = [f"🔎 <b>Проверка тегов</b>\nЦель: {mention(target.id, target.full_name)}"]
+    try:
+        me = await m.bot.get_chat_member(m.chat.id, m.bot.id)
+    except Exception as e:
+        return await m.answer("\n".join(lines) + f"\n❌ Не могу получить статус бота: {escape(str(e))}")
+    lines.append(f"Бот в группе: {me.status}")
+    if me.status != "administrator":
+        lines.append("❌ Бот не админ. Сделай его админом.")
+    else:
+        lines.append(f"Право «Управление тегами»: {getattr(me, 'can_manage_tags', 'неизвестно')}")
+    try:
+        await ensure_group(m.bot, m.chat)
+    except Exception:
+        pass
+    try:
+        member = await m.bot.get_chat_member(m.chat.id, target.id)
+    except Exception as e:
+        return await m.answer("\n".join(lines) + f"\n❌ Не вижу цель в группе: {escape(str(e))}")
+    lines.append(f"Статус цели в группе: {member.status}")
+    if member.status not in ("member", "restricted"):
+        lines.append("⚠️ Теги ставятся только обычным участникам. Админам и владельцу нет: проверяй на обычном аккаунте.")
+    tag = await player_tag(target.id)
+    if not tag:
+        lines.append("⚠️ У цели нет ни одного пройденного теста, тегу пока нечего показывать.")
+    else:
+        lines.append(f"Тег по результатам: «{escape(tag)}»")
+        if member.status in ("member", "restricted"):
+            try:
+                await m.bot(SetChatMemberTag(chat_id=m.chat.id, user_id=target.id, tag=tag))
+                lines.append("✅ Telegram принял тег. Если его не видно, обнови Telegram или перезайди в чат.")
+            except Exception as e:
+                lines.append(f"❌ Telegram вернул ошибку: {escape(str(e))}")
+    await m.answer("\n".join(lines))
 
 
 @router.my_chat_member()
@@ -1352,7 +1414,11 @@ async def group_autotag(m: Message):
     _tag_checked[key] = now
     g = await q("SELECT can_tags FROM groups WHERE chat_id=?", (m.chat.id,), one=True)
     if not g or not g["can_tags"]:
-        return
+        try:
+            if not await ensure_group(m.bot, m.chat):
+                return
+        except Exception:
+            return
     tag = await player_tag(m.from_user.id)
     if tag:
         await apply_tag(m.bot, m.chat.id, m.from_user.id, tag)
