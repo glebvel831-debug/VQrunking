@@ -1069,6 +1069,7 @@ def home_screen():
     kb.button(text="📋 Заявки", callback_data="a:rq")
     kb.button(text="📢 Рассылка", callback_data="a:bc")
     kb.button(text="🏷 Теги в группах", callback_data="a:tg")
+    kb.button(text="🎚 Выдать ранг себе", callback_data="a:gv")
     kb.button(text="🏠 В главное меню", callback_data="home")
     kb.adjust(2)
     return "🛠 <b>Админ-панель</b>\nВыбери раздел:", kb.as_markup()
@@ -1486,6 +1487,135 @@ async def cb_tags_sync(c: CallbackQuery):
         await asyncio.sleep(0.05)
     text, kb = await tags_screen()
     await show(c, f"✅ Готово. Тегов поставлено: {total}\n\n" + text, kb)
+
+
+# ----- выдача рангов себе (для проверки бота) -----
+async def give_rank(uid: int, name: str, cat_id: int, grade: str):
+    """Записывает завершённый тест, как будто админ сам себе его провёл."""
+    await q(
+        "INSERT INTO requests(player_id, player_name, tester_id, cat_id, status, grade) "
+        "VALUES(?,?,?,?,'done',?)",
+        (uid, name, uid, cat_id, grade),
+        commit=True,
+    )
+
+
+async def clear_player_tags(bot: Bot, uid: int):
+    """Пытается убрать тег игрока во всех группах (если бот может)."""
+    for g in await q("SELECT chat_id FROM groups WHERE can_tags=1"):
+        try:
+            member = await bot.get_chat_member(g["chat_id"], uid)
+            if member.status in ("member", "restricted"):
+                await bot(SetChatMemberTag(chat_id=g["chat_id"], user_id=uid, tag=None))
+        except Exception as e:
+            logging.info("тег не снят (%s, %s): %s", g["chat_id"], uid, e)
+
+
+def ranks_kb(prefix: str, back: str):
+    kb = InlineKeyboardBuilder()
+    for g in RANKS:
+        kb.button(text=f"{rank_icon(g)} {g}", callback_data=f"{prefix}:{g}")
+    kb.adjust(4)
+    kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=back))
+    return kb.as_markup()
+
+
+async def grant_screen(uid: int, note: str = ""):
+    cats = await q("SELECT * FROM categories ORDER BY id")
+    kb = InlineKeyboardBuilder()
+    for c in cats:
+        kb.button(text=c["name"], callback_data=f"a:gc:{c['id']}")
+    kb.button(text="⚡ Один ранг во все категории", callback_data="a:gall")
+    kb.button(text="🗑 Сбросить мои ранги", callback_data="a:greset")
+    kb.button(text="⬅️ Назад", callback_data="a:home")
+    kb.adjust(*([2] * (len(cats) // 2) + ([1] if len(cats) % 2 else []) + [1]))
+    info = await avg_rank_info(uid)
+    body = await profile_text(uid) if info else "Рангов у тебя пока нет."
+    text = "🎚 <b>Выдать ранг себе</b>\nДля проверки бота. Выбери категорию:\n\n" + body
+    if note:
+        text = note + "\n\n" + text
+    return text, kb.as_markup()
+
+
+async def after_grant(c: CallbackQuery, note: str):
+    """Обновляет теги в группах и показывает экран выдачи с итогом."""
+    uid = c.from_user.id
+    try:
+        await sync_player_tags(c.bot, uid)
+    except Exception:
+        logging.exception("не удалось обновить теги")
+    text, kb = await grant_screen(uid, note)
+    await show(c, text, kb)
+
+
+@admin_router.callback_query(F.data == "a:gv")
+async def cb_grant(c: CallbackQuery):
+    text, kb = await grant_screen(c.from_user.id)
+    await show(c, text, kb)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:gc:"))
+async def cb_grant_cat(c: CallbackQuery):
+    cid = int(c.data.split(":")[2])
+    cat = await q("SELECT name FROM categories WHERE id=?", (cid,), one=True)
+    if not cat:
+        return await c.answer("Категория не найдена", show_alert=True)
+    await show(c, f"🎚 <b>{escape(cat['name'])}</b>\nКакой ранг выдать себе?", ranks_kb(f"a:gr:{cid}", "a:gv"))
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:gr:"))
+async def cb_grant_rank(c: CallbackQuery):
+    _, _, cid, grade = c.data.split(":")
+    cid = int(cid)
+    cat = await q("SELECT name FROM categories WHERE id=?", (cid,), one=True)
+    if not cat or grade not in RANKS:
+        return await c.answer("Не получилось", show_alert=True)
+    await give_rank(c.from_user.id, c.from_user.full_name, cid, grade)
+    await after_grant(c, f"✅ Выдан ранг {rank_icon(grade)} <b>{grade}</b> в «{escape(cat['name'])}».")
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:gall")
+async def cb_grant_all(c: CallbackQuery):
+    await show(c, "⚡ Какой ранг выдать себе <b>во все категории</b>?", ranks_kb("a:gallr", "a:gv"))
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("a:gallr:"))
+async def cb_grant_all_rank(c: CallbackQuery):
+    grade = c.data.split(":")[2]
+    if grade not in RANKS:
+        return await c.answer("Не получилось", show_alert=True)
+    cats = await q("SELECT id FROM categories ORDER BY id")
+    for cat in cats:
+        await give_rank(c.from_user.id, c.from_user.full_name, cat["id"], grade)
+    await after_grant(c, f"✅ Выдан ранг {rank_icon(grade)} <b>{grade}</b> во все категории ({len(cats)}).")
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:greset")
+async def cb_grant_reset(c: CallbackQuery):
+    await show(
+        c,
+        "Удалить <b>все твои заявки и ранги</b> (и выданные себе, и полученные от тестеров)?",
+        yes_no("a:gresety", "a:gv"),
+    )
+    await c.answer()
+
+
+@admin_router.callback_query(F.data == "a:gresety")
+async def cb_grant_reset_yes(c: CallbackQuery):
+    uid = c.from_user.id
+    await q("DELETE FROM requests WHERE player_id=?", (uid,), commit=True)
+    try:
+        await clear_player_tags(c.bot, uid)
+    except Exception:
+        logging.exception("не удалось снять теги")
+    text, kb = await grant_screen(uid, "🗑 Твои ранги сброшены.")
+    await show(c, text, kb)
+    await c.answer()
 
 
 # ----- рассылка -----
